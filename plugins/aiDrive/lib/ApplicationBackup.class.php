@@ -38,8 +38,30 @@ class AiDriveApplicationBackup {
 			// Reject a snapshot if any database mutation happened while files were copied.
 			foreach($databases as $name=>$source){$check=$work.'/database-after.php';$this->snapshotDatabase($source,$check);if(hash_file('sha256',$check)!==$manifest['files'][$name]['sha256'])throw new RuntimeException('Database changed during backup; retry during maintenance');}
 			$zip->addFromString('backup-manifest.json',json_encode($manifest,JSON_PRETTY_PRINT|JSON_UNESCAPED_SLASHES));if(!$zip->close())throw new RuntimeException('Cannot finalize backup');chmod($file,0600);
-			$this->verify($file);$result=array('file'=>basename($file),'size'=>filesize($file),'sha256'=>hash_file('sha256',$file),'files'=>count($manifest['files']),'scope'=>$manifest['scope']);file_put_contents($file.'.sha256',$result['sha256']."\n",LOCK_EX);chmod($file.'.sha256',0600);return $result;
-		}catch(Throwable $e){try{@$zip->close();}catch(Throwable $ignored){}if(is_file($file)){chmod($file,0600);rename($file,$file.'.incomplete');}throw $e;}finally{$this->removeStage($work);flock($lock,LOCK_UN);fclose($lock);}
+			$this->verify($file);$result=array('file'=>basename($file),'size'=>filesize($file),'sha256'=>hash_file('sha256',$file),'files'=>count($manifest['files']),'scope'=>$manifest['scope']);file_put_contents($file.'.sha256',$result['sha256']."\n",LOCK_EX);chmod($file.'.sha256',0600);$result['pruned']=$this->retain();return $result;
+		}catch(Throwable $e){try{@$zip->close();}catch(Throwable $ignored){}if(is_file($file)){chmod($file,0600);rename($file,$file.'.incomplete');}$this->retain();throw $e;}finally{$this->removeStage($work);flock($lock,LOCK_UN);fclose($lock);}
+	}
+	/** Owner policy (2026-12-19): no backup history is kept on this server. After every create() only the newest
+	 * KEEP_ARCHIVES verified archives stay. Also removed: checksum files of pruned archives, checksum files without
+	 * an archive, failed-run fragments (.incomplete) and staging left by a killed run (.stage with its never-verified
+	 * archive). An archive without a checksum file and without a staging directory is not ours to judge and is left
+	 * alone. Must run under the backup lock so an archive still being written is never a candidate. */
+	const KEEP_ARCHIVES=1;
+	public function prune($keep=self::KEEP_ARCHIVES){
+		$lock=fopen($this->directory.'.backup.lock','c+');if(!$lock||!flock($lock,LOCK_EX|LOCK_NB))throw new RuntimeException('A backup is already running');
+		try{return $this->pruneLocked($keep);}finally{flock($lock,LOCK_UN);fclose($lock);}
+	}
+	private function retain(){
+		try{return $this->pruneLocked(self::KEEP_ARCHIVES);}catch(Throwable $e){if(defined('STDERR'))fwrite(STDERR,'backup retention skipped: '.$e->getMessage()."\n");return array();}
+	}
+	private function pruneLocked($keep){
+		$archives=array();foreach(glob($this->directory.'application-*.zip') as $file)if(is_file($file.'.sha256'))$archives[]=$file;
+		rsort($archives,SORT_STRING);// ids start with the UTC creation timestamp, so name order is age order
+		$doomed=array();foreach(array_slice($archives,max(1,(int)$keep)) as $file){$doomed[]=$file;$doomed[]=$file.'.sha256';}
+		foreach(glob($this->directory.'application-*.zip.sha256') as $file)if(!is_file(substr($file,0,-7)))$doomed[]=$file;
+		$doomed=array_merge($doomed,glob($this->directory.'application-*.zip.incomplete'));
+		foreach(glob($this->directory.'application-*.stage') as $stage){$this->removeStage($stage);$archive=substr($stage,0,-6).'.zip';if(is_file($archive)&&!is_file($archive.'.sha256'))$doomed[]=$archive;}
+		$removed=array();foreach($doomed as $file)if(@unlink($file))$removed[]=basename($file);return $removed;
 	}
 	private function safeName($name){return $name!==''&&strpos($name,"\0")===false&&strpos($name,'\\')===false&&!preg_match('#(^/|^[A-Za-z]:|(^|/)\.\.(/|$))#',$name);}
 	public function verify($file){
