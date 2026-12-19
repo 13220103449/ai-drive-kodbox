@@ -26,17 +26,19 @@ class AiDriveApplicationBackup {
 			if(count($databases)!==1)throw new RuntimeException('This backup currently supports exactly one SQLite database; MySQL requires a separate consistent dump');
 			if($zip->open($file,ZipArchive::CREATE|ZipArchive::EXCL)!==true)throw new RuntimeException('Cannot create application archive');
 			$manifest=array('format'=>'ai-drive-application-backup-v1','createdAt'=>time(),'scope'=>'Application code, configuration, consistent SQLite database and local persistent files; excludes mounted storage content','excluded'=>array('mounted Baidu/WebDAV/S3 file content','temporary caches','previous backup archives','BaoTa .user.ini and Nginx/TLS configuration'),'files'=>array());
-			foreach($databases as $name=>$source){$stage=$work.'/database.php';$this->snapshotDatabase($source,$stage);$manifest['files'][$name]=array('size'=>filesize($stage),'sha256'=>hash_file('sha256',$stage));$zip->addFile($stage,$name);}
-			$iterator=new RecursiveIteratorIterator(new RecursiveDirectoryIterator($this->root,FilesystemIterator::SKIP_DOTS));$bytes=0;
-			foreach($iterator as $entry){$name=str_replace('\\','/',substr($entry->getPathname(),strlen($this->root)));if($this->isExcluded($name)||isset($databases[$name]))continue;
-				if($entry->isLink())throw new RuntimeException('Symlink found; backup refuses to follow external content');if(!$entry->isFile())continue;
-				$skip=false;foreach($databases as $dbName=>$dbSource)if($name===$dbName.'-wal'||$name===$dbName.'-shm')$skip=true;if($skip)continue;
-				$bytes+=$entry->getSize();if($bytes>2147483648||disk_free_space($this->directory)<$entry->getSize()+268435456)throw new RuntimeException('Backup exceeds private staging capacity');
-				$stage=$work.'/files/'.$name;if(!is_dir(dirname($stage)))mkdir(dirname($stage),0700,true);$before=hash_file('sha256',$entry->getPathname());if(!copy($entry->getPathname(),$stage)||hash_file('sha256',$stage)!==$before||hash_file('sha256',$entry->getPathname())!==$before)throw new RuntimeException('Local content changed during backup; retry during maintenance');
+			// Stage the application files first. A file must not change while it is copied; the database is snapshotted
+			// only once every file is staged, so database-only writes (task logs, sessions, audit rows) cannot matter.
+			$bytes=0;
+			foreach($this->applicationFiles($databases) as $name=>$path){
+				$bytes+=filesize($path);if($bytes>self::MAX_ARCHIVE_BYTES||disk_free_space($this->directory)<filesize($path)+268435456)throw new RuntimeException('Backup exceeds private staging capacity');
+				$stage=$work.'/files/'.$name;if(!is_dir(dirname($stage)))mkdir(dirname($stage),0700,true);$before=hash_file('sha256',$path);if(!copy($path,$stage)||hash_file('sha256',$stage)!==$before)throw new RuntimeException('Local content changed during backup; retry during maintenance');
 				$manifest['files'][$name]=array('size'=>filesize($stage),'sha256'=>$before);$zip->addFile($stage,$name);
 			}
-			// Reject a snapshot if any database mutation happened while files were copied.
-			foreach($databases as $name=>$source){$check=$work.'/database-after.php';$this->snapshotDatabase($source,$check);if(hash_file('sha256',$check)!==$manifest['files'][$name]['sha256'])throw new RuntimeException('Database changed during backup; retry during maintenance');}
+			foreach($databases as $name=>$source){$stage=$work.'/database.php';$this->snapshotDatabase($source,$stage);$manifest['files'][$name]=array('size'=>filesize($stage),'sha256'=>hash_file('sha256',$stage));$zip->addFile($stage,$name);}
+			// The snapshot is consistent only if the staged files are still exactly the application's files: same set, same content.
+			$current=$this->applicationFiles($databases);
+			if(count($current)!==count($manifest['files'])-count($databases))throw new RuntimeException('Local content changed during backup; retry during maintenance');
+			foreach($current as $name=>$path)if(!isset($manifest['files'][$name])||@hash_file('sha256',$path)!==$manifest['files'][$name]['sha256'])throw new RuntimeException('Local content changed during backup; retry during maintenance');
 			$zip->addFromString('backup-manifest.json',json_encode($manifest,JSON_PRETTY_PRINT|JSON_UNESCAPED_SLASHES));if(!$zip->close())throw new RuntimeException('Cannot finalize backup');chmod($file,0600);
 			$this->verify($file);$result=array('file'=>basename($file),'size'=>filesize($file),'sha256'=>hash_file('sha256',$file),'files'=>count($manifest['files']),'scope'=>$manifest['scope']);file_put_contents($file.'.sha256',$result['sha256']."\n",LOCK_EX);chmod($file.'.sha256',0600);$result['pruned']=$this->retain();return $result;
 		}catch(Throwable $e){try{@$zip->close();}catch(Throwable $ignored){}if(is_file($file)){chmod($file,0600);rename($file,$file.'.incomplete');}$this->retain();throw $e;}finally{$this->removeStage($work);flock($lock,LOCK_UN);fclose($lock);}
@@ -47,6 +49,10 @@ class AiDriveApplicationBackup {
 	 * archive). An archive without a checksum file and without a staging directory is not ours to judge and is left
 	 * alone. Must run under the backup lock so an archive still being written is never a candidate. */
 	const KEEP_ARCHIVES=1;
+	/** Ceiling on staged bytes. The 2GiB of the first release was reached by the drive's local content on 2026-12-19
+	 * (2004MiB, 44MiB short), which would have failed every backup with 'Backup exceeds private staging capacity'.
+	 * Free disk space is checked per file before staging, so the ceiling only stops a runaway archive. */
+	const MAX_ARCHIVE_BYTES=17179869184;// 16GiB
 	public function prune($keep=self::KEEP_ARCHIVES){
 		$lock=fopen($this->directory.'.backup.lock','c+');if(!$lock||!flock($lock,LOCK_EX|LOCK_NB))throw new RuntimeException('A backup is already running');
 		try{return $this->pruneLocked($keep);}finally{flock($lock,LOCK_UN);fclose($lock);}
@@ -63,6 +69,17 @@ class AiDriveApplicationBackup {
 		foreach(glob($this->directory.'application-*.stage') as $stage){$this->removeStage($stage);$archive=substr($stage,0,-6).'.zip';if(is_file($archive)&&!is_file($archive.'.sha256'))$doomed[]=$archive;}
 		$removed=array();foreach($doomed as $file)if(@unlink($file))$removed[]=basename($file);return $removed;
 	}
+	/** Every file that belongs in the archive, as archive name => path. The databases themselves and their
+	 * transient journals come from snapshotDatabase() instead. Refuses symlinks. */
+	private function applicationFiles($databases){
+		$files=array();$iterator=new RecursiveIteratorIterator(new RecursiveDirectoryIterator($this->root,FilesystemIterator::SKIP_DOTS));
+		foreach($iterator as $entry){$name=str_replace('\\','/',substr($entry->getPathname(),strlen($this->root)));if($this->isExcluded($name)||isset($databases[$name]))continue;
+			if($entry->isLink())throw new RuntimeException('Symlink found; backup refuses to follow external content');if(!$entry->isFile())continue;
+			$skip=false;foreach($databases as $dbName=>$dbSource)if($name===$dbName.'-wal'||$name===$dbName.'-shm'||$name===$dbName.'-journal')$skip=true;if($skip)continue;
+			$files[$name]=$entry->getPathname();}
+		return $files;
+	}
+
 	private function safeName($name){return $name!==''&&strpos($name,"\0")===false&&strpos($name,'\\')===false&&!preg_match('#(^/|^[A-Za-z]:|(^|/)\.\.(/|$))#',$name);}
 	public function verify($file){
 		$zip=new ZipArchive();if($zip->open($file)!==true)throw new RuntimeException('Cannot open backup');

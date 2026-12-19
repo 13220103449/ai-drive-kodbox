@@ -9,8 +9,13 @@ if(count($argv)<4){fwrite(STDERR,"Usage: application-backup.php create|verify|st
  * 重试间隔里 queue-worker 正常干活。 */
 /* 2026-12-19：不再保留备份历史（主人决定：数据一律以网盘为准）。create() 成功后只留最新一份，失败残片与被打断的
  * 暂存目录当场删除，逻辑在 ApplicationBackup::pruneLocked；此前残片每次 1.4~1.9G 无人清理，叠加 64 份历史备份
- * 占掉数据盘 44G。已知局限：写入方若是周期性的（kodbox 计划任务守护由网页 user/view/call 拉起后每分钟写一次系统
- * 日志表），三次重试都可能撞上，当晚就没有新备份——要让一致性校验忽略纯日志表才能根治，尚未处理。 */
+ * 占掉数据盘 44G。 */
+/* 2026-12-19：根治连败。上面"概率足够低"的假设不成立——kodbox 计划任务守护由网页 user/view/call 拉起后每分钟写一次
+ * 系统日志表，从数据库快照到文件复制完的约一分钟窗口必然撞上，12-18、12-19 三次重试全败。现在不再要求数据库零写入：
+ * create() 先复制文件、再做数据库快照、最后把全部文件重哈希比对；只要文件集合与内容在快照时刻没变，快照就是一致的，
+ * 纯数据库写入（任务日志、会话、审计行）与备份无关。只有文件在打包期间真的变了才重试（以 "retry during maintenance"
+ * 识别，原先只认 "Database changed during backup"）。同次把打包总量上限从 2GiB 提到 16GiB：网盘本地文件已达 2.0GiB，
+ * 离旧上限只剩 44MiB，再存进一个文件备份就会以 "Backup exceeds private staging capacity" 硬失败。 */
 $marker='';
 try{
 	$service=new AiDriveApplicationBackup($argv[2],$argv[3]);
@@ -26,7 +31,7 @@ try{
 					$result=$service->create();
 					break;
 				}catch(RuntimeException $e){
-					if($attempt>=$maxAttempts||strpos($e->getMessage(),'Database changed during backup')===false)throw $e;
+					if($attempt>=$maxAttempts||strpos($e->getMessage(),'retry during maintenance')===false)throw $e;
 					// 先清维护标记再睡：等待期间 queue-worker 照常干活，不白停 5 分钟
 					if($marker&&is_file($marker))unlink($marker);
 					$marker='';

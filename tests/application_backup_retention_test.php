@@ -1,5 +1,7 @@
 <?php
-// AiDriveApplicationBackup retention: no backup history is kept on the server (owner policy, 2026-12-19).
+// AiDriveApplicationBackup, owner policy since 2026-12-19: no backup history is kept on the server, and a backup is
+// rejected only when files change while it is built. The database snapshot follows the file copy, so database-only
+// writes (task logs, sessions, audit rows) no longer matter; the files are re-hashed against the snapshot.
 $tmp=sys_get_temp_dir().'/aidrive-appbackup-'.bin2hex(random_bytes(4)).'/';mkdir($tmp,0777,true);
 $root=$tmp.'site/';$private=$tmp.'private/backups/';mkdir($root.'data/system',0777,true);mkdir($root.'data/files',0777,true);
 $database=$root.'data/system/db.php';$db=new SQLite3($database);$db->exec('CREATE TABLE t(id INTEGER PRIMARY KEY,v TEXT)');$db->exec("INSERT INTO t(v) VALUES('one')");$db->close();
@@ -9,6 +11,20 @@ function check($condition,$message){if(!$condition)throw new RuntimeException($m
 $checks=0;function ok($condition,$message){global $checks;check($condition,$message);$checks++;}
 function listing($directory){$names=array();foreach(scandir($directory) as $name)if($name!=='.'&&$name!=='..')$names[]=$name;sort($names);return $names;}
 function removeTree($path){if(is_link($path)||is_file($path))unlink($path);else{foreach(scandir($path) as $name)if($name!=='.'&&$name!=='..')removeTree($path.'/'.$name);rmdir($path);}}
+function attempt($service){$message='';try{$service->create();}catch(RuntimeException $e){$message=$e->getMessage();}return $message;}
+// 'exec' makes the helper itself the child process, so proc_terminate() reaches it instead of a wrapping shell.
+function spawn($script,$argument){return proc_open('exec '.PHP_BINARY.' '.escapeshellarg($script).' '.escapeshellarg($argument).' 60',array(0=>array('pipe','r'),1=>array('file','/dev/null','w'),2=>array('file','/dev/null','w')),$pipes);}
+function stop($process){proc_terminate($process);proc_close($process);}
+$changed='Local content changed during backup; retry during maintenance';
+file_put_contents($tmp.'tick.php',<<<'PHP'
+<?php $end=microtime(true)+(float)$argv[2];while(microtime(true)<$end){$db=new SQLite3($argv[1],SQLITE3_OPEN_READWRITE);$db->busyTimeout(10000);$db->exec("INSERT INTO t(v) VALUES('tick')");$db->close();usleep(100000);}
+PHP);
+file_put_contents($tmp.'touch.php',<<<'PHP'
+<?php $end=microtime(true)+(float)$argv[2];while(microtime(true)<$end){file_put_contents($argv[1],'changed '.microtime(true)."\n");usleep(100000);}
+PHP);
+file_put_contents($tmp.'add.php',<<<'PHP'
+<?php $end=microtime(true)+(float)$argv[2];$i=0;while(microtime(true)<$end){file_put_contents($argv[1].'/new-'.getmypid().'-'.($i++).'.txt',"new\n");usleep(100000);}
+PHP);
 try{
 	$service=new AiDriveApplicationBackup($root,$private);
 
@@ -36,19 +52,33 @@ try{
 	ok(count($service->verify($private.$second['file'])['files'])===3,'the retained archive must verify');
 
 	// A refused create() (symlink) must not leave its archive behind.
-	symlink($tmp,$root.'outside');$message='';try{$service->create();}catch(RuntimeException $e){$message=$e->getMessage();}
-	unlink($root.'outside');
+	symlink($tmp,$root.'outside');$message=attempt($service);unlink($root.'outside');
 	ok(strpos($message,'Symlink found')===0,'create() must still refuse symlinks (got: '.$message.')');
 	ok(listing($private)===array('.backup.lock',$second['file'],$second['file'].'.sha256'),'a refused create() must leave neither fragment nor staging behind');
 
-	// The production failure: a database write during the copy phase. The fragment must go, the previous archive must stay.
-	$big=$root.'data/files/big.bin';$h=fopen($big,'wb');for($i=0;$i<48;$i++)fwrite($h,random_bytes(4*1048576));fclose($h);// 192MB keeps the copy phase open for the writer below
-	file_put_contents($tmp.'writer.php','<?php $end=microtime(true)+(float)$argv[2];while(microtime(true)<$end){$db=new SQLite3($argv[1],SQLITE3_OPEN_READWRITE);$db->busyTimeout(10000);$db->exec("INSERT INTO t(v) VALUES(\'tick\')");$db->close();usleep(100000);}');
-	$writer=proc_open(PHP_BINARY.' '.escapeshellarg($tmp.'writer.php').' '.escapeshellarg($database).' 60',array(0=>array('pipe','r'),1=>array('file','/dev/null','w'),2=>array('file','/dev/null','w')),$pipes);
-	usleep(150000);$message='';try{$service->create();}catch(RuntimeException $e){$message=$e->getMessage();}
-	proc_terminate($writer);proc_close($writer);unlink($big);
-	ok($message==='Database changed during backup; retry during maintenance','a database write during the copy phase must still reject the snapshot (got: '.$message.')');
-	ok(listing($private)===array('.backup.lock',$second['file'],$second['file'].'.sha256'),'a retryable failure must remove its fragment and keep the previous archive');
+	// 96MB keeps every later backup open for at least a few hundred milliseconds, longer than the helpers' 100ms cadence.
+	$big=$root.'data/files/big.bin';$h=fopen($big,'wb');for($i=0;$i<24;$i++)fwrite($h,random_bytes(4*1048576));fclose($h);
+
+	// The production failure of 2026-12: a database write during the backup. It must not matter any more, and the
+	// archived database must be the state at snapshot time, i.e. after those writes began.
+	$writer=spawn($tmp.'tick.php',$database);usleep(300000);$third=$service->create();stop($writer);
+	ok($third['file']!==$second['file'],'database writes during the backup must not reject it');
+	$zip=new ZipArchive();$zip->open($private.$third['file']);$zip->extractTo($tmp.'check/','data/system/db.php');$zip->close();
+	$db=new SQLite3($tmp.'check/data/system/db.php');$ticks=(int)$db->querySingle("SELECT COUNT(*) FROM t WHERE v='tick'");$db->close();removeTree($tmp.'check');
+	ok($ticks>0,'the archived database must be the snapshot taken after the copy phase (tick rows: '.$ticks.')');
+	ok(count($service->verify($private.$third['file'])['files'])===4,'the archive must hold every file and the database');
+	ok(in_array($second['file'],$third['pruned'],true),'a successful create() must prune the previous archive');
+	ok(listing($private)===array('.backup.lock',$third['file'],$third['file'].'.sha256'),'after create() only the newest archive remains');
+
+	// A file modified while the backup is built must still reject it, without leaving anything behind.
+	$modifier=spawn($tmp.'touch.php',$root.'data/files/a.txt');usleep(300000);$message=attempt($service);stop($modifier);file_put_contents($root.'data/files/a.txt',"alpha\n");
+	ok($message===$changed,'a file modified during the backup must reject it (got: '.$message.')');
+	ok(listing($private)===array('.backup.lock',$third['file'],$third['file'].'.sha256'),'a rejected create() must leave neither fragment nor staging behind');
+
+	// So must a file added while the backup is built.
+	$adder=spawn($tmp.'add.php',$root.'data/files');usleep(300000);$message=attempt($service);stop($adder);foreach(glob($root.'data/files/new-*') as $file)unlink($file);
+	ok($message===$changed,'a file added during the backup must reject it (got: '.$message.')');
+	ok(listing($private)===array('.backup.lock',$third['file'],$third['file'].'.sha256'),'a rejected create() must leave neither fragment nor staging behind');
 
 	// prune() never competes with a running backup.
 	$lock=fopen($private.'.backup.lock','c+');flock($lock,LOCK_EX);$refused='';
@@ -61,6 +91,6 @@ try{
 	exec(PHP_BINARY.' '.escapeshellarg(dirname(__DIR__).'/plugins/aiDrive/bin/application-backup.php').' prune '.escapeshellarg($root).' '.escapeshellarg($private).' 2>/dev/null',$lines,$code);
 	$output=json_decode((string)end($lines),true);
 	ok($code===0&&is_array($output)&&in_array('application-20261206-000000-0a0a0a0a.zip.incomplete',$output['removed'],true),'the prune CLI operation must remove and report leftovers');
-	ok(listing($private)===array('.backup.lock',$second['file'],$second['file'].'.sha256'),'the prune CLI operation must keep the verified archive');
+	ok(listing($private)===array('.backup.lock',$third['file'],$third['file'].'.sha256'),'the prune CLI operation must keep the verified archive');
 }catch(Throwable $e){removeTree($tmp);throw $e;}
-removeTree($tmp);echo "AI Drive application backup retention tests passed ($checks checks)\n";
+removeTree($tmp);echo "AI Drive application backup retention and consistency tests passed ($checks checks)\n";
